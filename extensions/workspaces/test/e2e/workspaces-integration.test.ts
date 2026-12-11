@@ -2878,7 +2878,8 @@ it.concurrent('merges what landed on the push remote, not the fetch remote, when
   expect(await readFile(join(f.projectRoot, 'push.txt'), 'utf8')).toBe('push.txt')
 })
 
-it.concurrent('PR mode pushes and opens the pull request on the push remote, not the fetch remote', async () => {
+/** `origin` fetches one bare repo and pushes to another (a GitHub-style ssh URL served by a local bare). */
+async function splitRemote() {
   const paths = await repository()
   const fetchRemote = join(paths.directory, 'fetch.git')
   const pushRemote = join(paths.directory, 'owner', 'repo.git')
@@ -2906,7 +2907,11 @@ exec sh -c "$last"
   )
   await git(paths.projectRoot, 'config', 'core.sshCommand', ssh)
   await git(paths.projectRoot, 'push', '-q', 'origin', 'main')
+  return { paths, fetchRemote, pushRemote }
+}
 
+it.concurrent('PR mode pushes and opens the pull request on the push remote, not the fetch remote', async () => {
+  const { paths, fetchRemote, pushRemote } = await splitRemote()
   const f = await lander({ pr: {} }, paths)
   const id = await f.create()
   await f.service.ready(id, context)
@@ -2919,6 +2924,21 @@ exec sh -c "$last"
   expect(await git(pushRemote, 'rev-parse', `ultimate/pr-${id}`)).toBe(result.sha)
   expect(await git(fetchRemote, 'rev-parse', `ultimate/pr-${id}`).catch(() => '')).toBe('')
   expect((await ghCalls(f.projectRoot)).join(' ')).toContain('--repo owner/repo')
+})
+
+it.concurrent('the watcher queries gh for the push remote repo', async () => {
+  const { paths } = await splitRemote()
+  const f = await lander({ pr: {} }, paths)
+  const id = await f.create()
+  await f.service.ready(id, context)
+  await commit((await f.service.get(id, context))!.path, 'pr.txt')
+  await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  await f.service.watch.reconcilePr(await pendingPr(f))
+  const calls = await ghCalls(f.projectRoot)
+  expect(calls.some((call) => call.includes('pr view') && call.includes('--repo owner/repo'))).toBe(
+    true,
+  )
 })
 
 const ghCalls = async (projectRoot: string) =>
@@ -3419,7 +3439,11 @@ it.concurrent('records a divergence and leaves the clone alone when it has local
   })
   expect(saved.items[String(id)].landed).toBeUndefined()
   expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(local)
-  const landed = await f.host.eventLog.recent({ events: [SubmissionLanded] })
-  expect(landed).toHaveLength(1)
-  expect(landed[0].data.divergence).toBe('the clone has local commits on main; pull it yourself')
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(0)
+  await (await f.opened.harness.conversation(id, context))!.waitForIdle(context)
+  const request = await f.opened.harness.commit(
+    (tx) => tx.submissionByRequest(id, `pr:${submission}`),
+    context,
+  )
+  expect(request).toMatchObject({ type: 'input' })
 })

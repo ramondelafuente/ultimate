@@ -9,7 +9,7 @@ import { needsRestart as restartNeeded } from '../../lib/layers.ts'
 import { installOwed, installOwedPackages } from '../../lib/packages.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { SubmissionFailed, SubmissionLanded } from './api.ts'
-import { failure, installHint, resolvePushUrl, resolveRemoteCredential } from './lander.ts'
+import { failure, ghRepo, installHint, resolvePushUrl, resolveRemoteCredential } from './lander.ts'
 import type { PendingPr, WorkspaceIndex } from './types.ts'
 
 export const PR_TICK = 5 * 60_000
@@ -37,9 +37,19 @@ export function createPrWatch(options: {
   const ghView = async (pending: PendingPr): Promise<GhPrState> => {
     const signal = AbortSignal.timeout(slowGitTimeoutMs)
     const token = await resolveRemoteCredential(pending.source, pending.remote, signal)
+    const pushUrl = await resolvePushUrl(pending.source, signal, pending.remote)
+    const repo = ghRepo(pushUrl)
+    const repoArgs = repo ? ['--repo', repo] : []
     const { stdout } = await exec(
       'gh',
-      ['pr', 'view', String(pending.number), '--json', 'state,mergeCommit,isDraft,mergeable'],
+      [
+        'pr',
+        'view',
+        String(pending.number),
+        ...repoArgs,
+        '--json',
+        'state,mergeCommit,isDraft,mergeable',
+      ],
       {
         cwd: pending.source,
         signal,
@@ -127,6 +137,19 @@ export function createPrWatch(options: {
       restartsItself = needsRestart && !installFailed && !process.env.ULTIMATE_INSTANCE_OWNER
     }
 
+    if (!advanced) {
+      const conversation = await host.harness().conversation(pending.conversationId, context)
+      await conversation?.submit(
+        {
+          type: 'input',
+          content: `PR #${pending.number} merged, but the local clone has commits on ${pending.base}; pull it yourself.`,
+          whenBusy: 'followUp',
+          requestId: `pr:${pending.submission}`,
+        },
+        context,
+      )
+    }
+
     const concluded = await host.harness().commit(async (tx) => {
       const draft = await tx.doc(doc, ROOT_CONVERSATION_ID)
       const saved = draft.pendingPrs[String(pending.conversationId)]
@@ -170,23 +193,23 @@ export function createPrWatch(options: {
               `Not concluding #${pending.conversationId} after its pull request merged: ${String(error)}`,
             )
           }
+        await host.emit(tx, SubmissionLanded, {
+          submission: pending.submission,
+          conversationId: pending.conversationId,
+          at: result.at,
+          sha: mergedSha,
+          base: result.base!,
+          target: pending.base,
+          lander: result.lander,
+          divergence: mergedDivergence ?? result.divergence,
+          title: subject.title ?? (await tx.doc(host.metadata, pending.conversationId)).title ?? '',
+          ...(subject.summary ? { summary: subject.summary } : {}),
+          ...(subject.feature ? { feature: subject.feature } : {}),
+          commits: commits.slice(0, 10),
+          commitCount: commits.length,
+          paths: (result.paths ?? []).slice(0, 8),
+        })
       }
-      await host.emit(tx, SubmissionLanded, {
-        submission: pending.submission,
-        conversationId: pending.conversationId,
-        at: result.at,
-        sha: mergedSha,
-        base: result.base!,
-        target: pending.base,
-        lander: result.lander,
-        divergence: mergedDivergence ?? result.divergence,
-        title: subject.title ?? (await tx.doc(host.metadata, pending.conversationId)).title ?? '',
-        ...(subject.summary ? { summary: subject.summary } : {}),
-        ...(subject.feature ? { feature: subject.feature } : {}),
-        commits: commits.slice(0, 10),
-        commitCount: commits.length,
-        paths: (result.paths ?? []).slice(0, 8),
-      })
       return concludedInThisCommit
     }, context)
     if (concluded)
@@ -198,10 +221,20 @@ export function createPrWatch(options: {
   }
 
   async function onClosed(pending: PendingPr) {
-    const closed = await host.harness().commit(async (tx) => {
+    const conversation = await host.harness().conversation(pending.conversationId, context)
+    await conversation?.submit(
+      {
+        type: 'input',
+        content: `[lander] Submission ${pending.submission} (#${pending.conversationId}) was not landed: the pull request was closed without merging. Re-open it, or re-submit to open a new one.`,
+        whenBusy: 'followUp',
+        requestId: `pr:${pending.submission}`,
+      },
+      context,
+    )
+    await host.harness().commit(async (tx) => {
       const draft = await tx.doc(doc, ROOT_CONVERSATION_ID)
       const saved = draft.pendingPrs[String(pending.conversationId)]
-      if (!saved || saved.submission !== pending.submission) return false
+      if (!saved || saved.submission !== pending.submission) return
       delete draft.pendingPrs[String(pending.conversationId)]
       const result = draft.results[pending.submission]
       if (result !== undefined) {
@@ -214,19 +247,7 @@ export function createPrWatch(options: {
         target: pending.base,
         reason: 'the pull request was closed without merging',
       })
-      return true
     }, context)
-    if (!closed) return
-    const conversation = await host.harness().conversation(pending.conversationId, context)
-    await conversation?.submit(
-      {
-        type: 'input',
-        content: `[lander] Submission ${pending.submission} (#${pending.conversationId}) was not landed: the pull request was closed without merging. Re-open it, or re-submit to open a new one.`,
-        whenBusy: 'followUp',
-        requestId: `pr:${pending.submission}`,
-      },
-      context,
-    )
   }
 
   async function reconcilePr(pending: PendingPr): Promise<void> {
