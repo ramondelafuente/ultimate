@@ -21,6 +21,7 @@ import {
 import { NoticeEvent } from '../../shared/events.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { Standing } from '../subagents/api.ts'
+import { PrOpened, PrReviewDone } from '../workspaces/api.ts'
 import { RunFailed } from './api.ts'
 import { AddAction, InboxDoc, DoneAction } from './refs.ts'
 import type { Item } from './refs.ts'
@@ -86,6 +87,10 @@ const checkedText = (text: unknown): string => {
 }
 
 export async function add(tx: Tx, text: unknown, owner: unknown, key?: unknown): Promise<Item> {
+  const trimmed = checkedText(text)
+  if (!OWNERS.includes(owner as Item['owner']))
+    throw new Error("owner must be 'user' or 'ultimate'")
+  const owned = owner as Item['owner']
   if (key !== undefined && key !== null) {
     if (typeof key !== 'string' || !key || key.length > KEY_CHARS)
       throw new Error(`key must be a nonempty string of at most ${KEY_CHARS} characters`)
@@ -97,20 +102,17 @@ export async function add(tx: Tx, text: unknown, owner: unknown, key?: unknown):
       )
       return copyBeyondTransaction(current ?? known.item)
     }
-    const item = await add(tx, text, owner)
+    const item = await append(tx, { kind: 'todo', text: trimmed, owner: owned, key })
     receipts.keys.push({ key, item: copyBeyondTransaction(item) })
     receipts.keys.splice(0, receipts.keys.length - KEY_LIMIT)
     return item
   }
-  const trimmed = checkedText(text)
-  if (!OWNERS.includes(owner as Item['owner']))
-    throw new Error("owner must be 'user' or 'ultimate'")
-  return append(tx, { kind: 'todo', text: trimmed, owner: owner as Item['owner'] })
+  return append(tx, { kind: 'todo', text: trimmed, owner: owned })
 }
 
 export async function append(
   tx: Tx,
-  item: Pick<Item, 'kind' | 'text' | 'owner' | 'conversation'>,
+  item: Pick<Item, 'kind' | 'text' | 'owner' | 'conversation' | 'key'>,
 ): Promise<Item> {
   const inbox = await tx.doc(Inbox, ROOT_CONVERSATION_ID)
   const added: Item = { ...item, id: inbox.next++, at: Date.now() }
@@ -207,7 +209,11 @@ export const actions = {
       ),
   ),
   done: implementAction(DoneAction, (args, { host }) =>
-    host.harness().commit((tx) => mark(tx, field(args, 'id')), context),
+    host.harness().commit(async (tx) => {
+      const item = await mark(tx, field(args, 'id'))
+      if (item.key) await host.emit(tx, PrReviewDone, { key: item.key })
+      return item
+    }, context),
   ),
 }
 
@@ -242,6 +248,9 @@ export default function inboxExtension(host: ExtensionHost) {
         conversation: data.conversation,
       })),
   )
+  host.react('pr-to-do', [PrOpened], async (tx, { data }) => {
+    await add(tx, `Review pull request #${data.number}: ${data.url}`, 'user', data.toDoKey)
+  })
   return defineExtension({
     name: 'inbox',
     hooks: [
@@ -277,6 +286,7 @@ export default function inboxExtension(host: ExtensionHost) {
             }
             if (args.action === 'done') {
               const todo = await mark(tx, args.id)
+              if (todo.key) await host.emit(tx, PrReviewDone, { key: todo.key })
               return `Done ${todo.id}: ${todo.text}`
             }
             if (args.action === 'update') {

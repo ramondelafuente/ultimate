@@ -18,9 +18,21 @@ type CheckCommand = string
 type LastOutputLine = string
 type TargetTipBeforeLanding = string
 type PushedRemoteBranch = string
+type PullRequestUrl = string
 type OutputTail = string
 type StaleReferenceWarning = string
 type UnixMilliseconds = number
+
+export type PendingPr = {
+  number: number
+  conversationId: ConversationId
+  source: string
+  base: string
+  tip: string
+  submission: string
+  remote: string
+  notice?: string
+}
 
 export type QueueEntry = {
   id: string
@@ -66,6 +78,10 @@ export type LanderOutcome = {
   refs?: StaleReferenceWarning[]
   weight?: Weight
   pushed?: PushedRemoteBranch
+  pullRequest?: PullRequestUrl
+  prBranch?: PushedRemoteBranch
+  prNumber?: number
+  mergedAt?: UnixMilliseconds
   needsRestart?: boolean
   restartsItself?: boolean
   reason?: string
@@ -89,6 +105,7 @@ type SourceCheckout = string
 export type WorkspaceIndex = {
   items: Record<string, Workspace>
   queue: QueueEntry[]
+  pendingPrs: Record<string, PendingPr>
   landers: Record<SourceCheckout, TaskId>
   landerConversations: Record<SourceCheckout, ConversationId>
   results: Record<

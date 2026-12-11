@@ -23,6 +23,7 @@ export { Workspaces, useWorkspacesMeta } from './panel.solid.tsx'
 const noWorkspaces: WorkspaceIndex = {
   items: {},
   queue: [],
+  pendingPrs: {},
   landers: {},
   landerConversations: {},
   results: {},

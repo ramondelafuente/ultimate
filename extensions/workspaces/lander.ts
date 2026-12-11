@@ -17,6 +17,8 @@ import { withAbortSignal } from '@earendil-works/chord/context'
 import { defineTask, ROOT_CONVERSATION_ID } from '@earendil-works/pi-durable'
 import { debounce, deadline } from '../../lib/timers.shared.ts'
 import { contains, git, slowGitTimeoutMs } from '../../lib/git.ts'
+import { exec } from '../../lib/exec.ts'
+import { spawn } from '../../lib/spawn.ts'
 import { overshadowed, retriedLater } from '../../lib/errors.shared.ts'
 import { needsRestart as restartNeeded } from '../../lib/layers.ts'
 import { installOwed, installOwedPackages } from '../../lib/packages.ts'
@@ -25,11 +27,19 @@ import { runGroup, sweepPidFiles } from '../../lib/process-group.ts'
 import { landingWeight } from '../../lib/token-weight.ts'
 import { formatStaleRef, projectFiles, staleRefs, touchedBy } from '../../lib/stale-refs.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
-import { CheckCache, CheckRan, SubmissionFailed, SubmissionLanded } from './api.ts'
+import { CheckCache, CheckRan, PrOpened, SubmissionFailed, SubmissionLanded } from './api.ts'
 import type { CachedCheckPass } from './api.ts'
+import { prReviewKey } from './pr-review.ts'
 import { setup } from './setup.ts'
 import { addCheckout, listWorktrees, treePath } from './tree.ts'
-import type { Landed, LanderEntry, LanderOutcome, QueueEntry, WorkspaceIndex } from './types.ts'
+import type {
+  Landed,
+  LanderEntry,
+  LanderOutcome,
+  PendingPr,
+  QueueEntry,
+  WorkspaceIndex,
+} from './types.ts'
 import { LanderLog } from './entries.shared.ts'
 import { restartBadge, restartLine } from './restart.shared.ts'
 import { LanderReportEntry } from './refs.ts'
@@ -102,7 +112,7 @@ const starterLine = (
   outcome: WorkspaceIndex['results'][string],
 ) =>
   [
-    `#${branch}${outcome.subject?.title ? ` ${outcome.subject.title}` : ''} ${outcome.commits?.length ? `landed as ${sha.slice(0, 7)} on ${outcome.target}` : `had nothing new to land on ${outcome.target}`}`,
+    `#${branch}${outcome.subject?.title ? ` ${outcome.subject.title}` : ''} ${outcome.pullRequest ? `opened a pull request on ${outcome.target}` : outcome.commits?.length ? `landed as ${sha.slice(0, 7)} on ${outcome.target}` : `had nothing new to land on ${outcome.target}`}`,
     ...(outcome.pushed ? [`pushed`] : []),
     ...(outcome.reason ? [outcome.reason] : []),
     ...(outcome.needsRestart ? [restartBadge(outcome)] : []),
@@ -127,9 +137,11 @@ type Host = Pick<
 type Seconds = number
 type Check = { command: string; timeout?: Seconds }
 type ConcurrentCheckGroup = Check[]
+type PullRequest = { base?: string; draft?: boolean; title?: string; body?: string }
 type Settings = {
   checks: (Check | ConcurrentCheckGroup)[]
   push?: string
+  pr?: PullRequest
 }
 const maxTargetMoveAttempts = 3
 type CheckLimits = { stall: Seconds; total: Seconds }
@@ -266,9 +278,29 @@ const parseCheck = (value: unknown): Check | undefined => {
   if (timeout === undefined) return { command }
   return typeof timeout === 'number' && timeout > 0 ? { command, timeout } : undefined
 }
+const parsePullRequest = (value: unknown): PullRequest | undefined => {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object')
+    throw new Error('lander.pr must be an object of { base?, draft?, title?, body? }')
+  const { base, draft, title, body } = value as Record<string, unknown>
+  if (base !== undefined && typeof base !== 'string')
+    throw new Error('lander.pr.base must be a branch name')
+  if (draft !== undefined && typeof draft !== 'boolean')
+    throw new Error('lander.pr.draft must be a boolean')
+  if (title !== undefined && typeof title !== 'string')
+    throw new Error('lander.pr.title must be a string')
+  if (body !== undefined && typeof body !== 'string')
+    throw new Error('lander.pr.body must be a string')
+  return {
+    ...(base !== undefined ? { base } : {}),
+    ...(draft !== undefined ? { draft } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(body !== undefined ? { body } : {}),
+  }
+}
 export const landerSettings = async (host: Pick<Host, 'projectSettings'>): Promise<Settings> => {
   const lander = (await host.projectSettings()).lander as
-    | { checks?: unknown; push?: unknown }
+    | { checks?: unknown; push?: unknown; pr?: unknown }
     | undefined
   const entries = lander?.checks ?? []
   const checks = Array.isArray(entries)
@@ -286,15 +318,16 @@ export const landerSettings = async (host: Pick<Host, 'projectSettings'>): Promi
     )
   if (lander?.push !== undefined && typeof lander.push !== 'string')
     throw new Error('lander.push must be a remote name')
-  const pushOutsidePreview =
-    lander?.push && !process.env.ULTIMATE_PREVIEW_BRANCH ? lander.push : undefined
+  const pr = parsePullRequest(lander?.pr)
+  const preview = Boolean(process.env.ULTIMATE_PREVIEW_BRANCH)
   return {
     checks: checks as Settings['checks'],
-    ...(pushOutsidePreview ? { push: pushOutsidePreview } : {}),
+    ...(!preview && (lander?.push || pr) ? { push: lander?.push ?? 'origin' } : {}),
+    ...(!preview && pr ? { pr } : {}),
   }
 }
 const lines = (text: string) => text.split('\n').filter(Boolean)
-const failure = (error: unknown) => {
+export const failure = (error: unknown) => {
   const output = error as Error & { stdout?: string; stderr?: string }
   return `${output.stdout ?? ''}${output.stderr ?? ''}${output.stdout || output.stderr ? '' : output.message}`
     .trim()
@@ -306,6 +339,45 @@ const remote = (cwd: string, signal: AbortSignal, ...args: string[]) =>
   git({ cwd, signal, timeout: slowGitTimeoutMs }, ...args)
 const rewriteTree = (cwd: string, ...args: string[]) =>
   git({ cwd, timeout: slowGitTimeoutMs }, ...args)
+
+const remoteCredentialTarget = (url: string): { protocol: string; host: string } | undefined => {
+  const scpLike = /^(?:(?:[^@/]+)@)?([^:/]+):/.exec(url)
+  if (scpLike && !/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return { protocol: 'ssh', host: scpLike[1] }
+  if (!URL.canParse(url)) return undefined
+  const parsed = new URL(url)
+  return parsed.hostname
+    ? { protocol: parsed.protocol.replace(/:$/, ''), host: parsed.hostname }
+    : undefined
+}
+
+export const resolvePushUrl = async (cwd: string, signal: AbortSignal, remoteName: string) =>
+  remote(cwd, signal, 'remote', 'get-url', '--push', remoteName).catch(() => remoteName)
+
+export const resolveRemoteCredential = async (
+  cwd: string,
+  remoteName: string,
+  signal: AbortSignal,
+): Promise<string | undefined> => {
+  const url = await resolvePushUrl(cwd, signal, remoteName)
+  const target = remoteCredentialTarget(url)
+  if (!target) return undefined
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', ['credential', 'fill'], { cwd, signal })
+    let out = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => (out += chunk))
+    child.stderr.resume()
+    child.on('error', reject)
+    child.on('close', (code) => {
+      if (code !== 0) return resolve(undefined)
+      const password = out
+        .split('\n')
+        .find((line) => line.startsWith('password='))
+        ?.slice('password='.length)
+      resolve(password || undefined)
+    })
+    child.stdin.end(`protocol=${target.protocol}\nhost=${target.host}\n\n`)
+  })
+}
 
 type CheckedIntegration = {
   base: string
@@ -336,6 +408,7 @@ type CommittedDeliveryDecision = {
   headline: string
   outcome: WorkspaceIndex['results'][string]
   concluded: boolean
+  pr?: boolean
   starter?: ConversationId
 }
 type ConcludedBranchRelease = { phase: 'release'; conversationId: ConversationId }
@@ -442,13 +515,24 @@ export function createLander(
     text: string,
     outcome: LanderOutcome,
     sha = outcome.sha,
+    pending?: PendingPr,
   ) =>
     run.runtime.commit(async (tx) => {
       const { id, entry, runtime } = run
       const draft = await tx.doc(Workspaces, ROOT_CONVERSATION_ID)
       const steps = draft.queue.find((item) => item.id === id)!.steps
       draft.queue = draft.queue.filter((item) => item.id !== id)
-      if (outcome.sha) draft.items[String(entry.conversationId)].landed = outcome.sha
+      if (outcome.sha && !outcome.pullRequest)
+        draft.items[String(entry.conversationId)].landed = outcome.sha
+      if (pending) draft.pendingPrs[String(pending.conversationId)] = pending
+      if (pending)
+        await host.emit(tx, PrOpened, {
+          submission: id,
+          conversationId: entry.conversationId,
+          number: pending.number,
+          url: outcome.pullRequest!,
+          toDoKey: prReviewKey(entry.conversationId),
+        })
       draft.results[id] = {
         ...outcome,
         at: entry.at,
@@ -460,8 +544,9 @@ export function createLander(
         conversationId: entry.conversationId,
         ...(entry.subject ? { subject: entry.subject } : {}),
       }
+      const pendingSubmissions = new Set(Object.values(draft.pendingPrs).map((pr) => pr.submission))
       for (const old of Object.keys(draft.results).slice(0, -recentSubmitCardOutcomeLimit))
-        delete draft.results[old]
+        if (!pendingSubmissions.has(old)) delete draft.results[old]
       await log(tx, runtime.conversationId, entry, outcome)
       if (outcome.outcome === 'failed')
         await host.emit(tx, SubmissionFailed, {
@@ -470,7 +555,7 @@ export function createLander(
           target: entry.target,
           reason: outcome.reason ?? '',
         })
-      if (outcome.outcome === 'landed') {
+      if (outcome.outcome === 'landed' && !outcome.pullRequest) {
         const subject = entry.subject ?? {}
         const commits = (outcome.commits ?? []).map((commit) => {
           const space = commit.indexOf(' ')
@@ -589,6 +674,132 @@ export function createLander(
         ...(restartsItself ? { restartsItself } : {}),
       },
       sha,
+    )
+  }
+  const prReport = async (run: LandRun, settings: Settings, landed: Landed, sha: string) => {
+    const pr = settings.pr!
+    const prRemote = settings.push ?? 'origin'
+    const prBranch = `ultimate/pr-${run.entry.conversationId}`
+    const base = pr.base ?? run.entry.target
+    const subject = run.entry.subject ?? {}
+    const metadata = await host
+      .harness()
+      .snapshot(host.metadata, run.entry.conversationId, run.context)
+    const title = pr.title ?? subject.title ?? metadata?.title ?? `#${run.entry.conversationId}`
+    const body =
+      pr.body ??
+      ([subject.summary, run.entry.divergence ? `Diverged: ${run.entry.divergence}` : undefined]
+        .filter(Boolean)
+        .join('\n\n') ||
+        'No description.')
+    await step(run, `pushing to ${prRemote}/${prBranch}`)
+    let remoteHead = ''
+    try {
+      remoteHead = await remote(
+        run.entry.source,
+        run.runtime.signal,
+        'ls-remote',
+        prRemote,
+        `refs/heads/${prBranch}`,
+      )
+    } catch (error) {
+      if (run.runtime.signal.aborted) throw error
+      return fail(run, `${prRemote} is unreachable`, failure(error))
+    }
+    const remoteSha = remoteHead.split(/\s/)[0]
+    const force = remoteSha ? [`--force-with-lease=refs/heads/${prBranch}:${remoteSha}`] : []
+    try {
+      await remote(
+        run.entry.source,
+        run.runtime.signal,
+        'push',
+        '-q',
+        prRemote,
+        `${sha}:refs/heads/${prBranch}`,
+        ...force,
+      )
+    } catch (error) {
+      if (run.runtime.signal.aborted) throw error
+      if (!run.pushRetried) return retry(run, true)
+      return fail(run, `${prRemote} rejected the push to ${prBranch}`, failure(error))
+    }
+    await step(run, 'opening the pull request')
+    const token = await resolveRemoteCredential(run.entry.source, prRemote, run.runtime.signal)
+    const gh = (args: string[]) =>
+      exec('gh', args, {
+        cwd: run.entry.source,
+        signal: run.runtime.signal,
+        timeout: slowGitTimeoutMs,
+        maxBuffer: 1024 * 1024,
+        ...(token ? { env: { ...process.env, GH_TOKEN: token } } : {}),
+      })
+    let url: string
+    let number: number
+    try {
+      const listed = await gh([
+        'pr',
+        'list',
+        '--head',
+        prBranch,
+        '--state',
+        'open',
+        '--json',
+        'number',
+        '--jq',
+        '.[0].number',
+      ])
+      const existing =
+        listed.stdout.trim() && listed.stdout.trim() !== 'null' ? listed.stdout.trim() : undefined
+      if (existing) {
+        number = Number(existing)
+        await gh(['pr', 'edit', existing, '--base', base, '--title', title, '--body', body])
+        url = (await gh(['pr', 'view', existing, '--json', 'url', '--jq', '.url'])).stdout.trim()
+      } else {
+        url = (
+          await gh([
+            'pr',
+            'create',
+            '--base',
+            base,
+            '--head',
+            prBranch,
+            '--title',
+            title,
+            '--body',
+            body,
+            ...(pr.draft ? ['--draft'] : []),
+          ])
+        ).stdout.trim()
+        number = Number(url.slice(url.lastIndexOf('/') + 1))
+      }
+    } catch (error) {
+      if (run.runtime.signal.aborted) throw error
+      const missing = (error as Error & { code?: string }).code === 'ENOENT'
+      return fail(
+        run,
+        missing
+          ? '`gh` is not installed; run `brew install gh` and `gh auth login`, then submit again.'
+          : `opening the pull request failed: ${failure(error)}${token ? '' : ' Log in to `gh` (`gh auth login`), or configure a credential helper for the remote.'}`,
+      )
+    }
+    return commitLandingOutcome(
+      run,
+      [
+        `Opened pull request ${url} on ${base}. ${run.entry.target} was not merged.`,
+        `Commits:\n${landed.commits.join('\n')}`,
+        ...(landed.refs ?? []).map((ref) => `Stale reference: ${ref}`),
+      ].join('\n'),
+      { ...landedOutcome(landed), pullRequest: url, prBranch, prNumber: number },
+      sha,
+      {
+        number,
+        conversationId: run.entry.conversationId,
+        source: run.entry.source,
+        base,
+        tip: sha,
+        submission: run.id,
+        remote: prRemote,
+      },
     )
   }
   const mergeIntoIntegration = async (
@@ -747,25 +958,25 @@ export function createLander(
             if (!mergedBeforeChecks) {
               await step(run, 'preparing')
               const base = await git(path, 'rev-parse', 'HEAD')
-              if (
-                settings.push &&
-                (await remote(path, signal, 'ls-remote', settings.push, `refs/heads/${target}`))
-              ) {
-                await remote(path, signal, 'fetch', '-q', settings.push, target)
-                const fetched = await git(path, 'rev-parse', 'FETCH_HEAD')
-                if (!(await contains(path, fetched, 'HEAD'))) {
-                  await step(run, `merging ${settings.push}/${target}`)
-                  if (
-                    await mergeIntoIntegration(
-                      run,
-                      path,
-                      fetched,
-                      `Merge ${settings.push}/${target}`,
-                      `${settings.push}/${target} conflicts with local ${target}`,
-                      `Reconcile ${settings.push}/${target} with local ${target}, then submit again.`,
+              if (settings.push) {
+                const pushUrl = await resolvePushUrl(path, signal, settings.push)
+                if (await remote(path, signal, 'ls-remote', pushUrl, `refs/heads/${target}`)) {
+                  await remote(path, signal, 'fetch', '-q', pushUrl, target)
+                  const fetched = await git(path, 'rev-parse', 'FETCH_HEAD')
+                  if (!(await contains(path, fetched, 'HEAD'))) {
+                    await step(run, `merging ${settings.push}/${target}`)
+                    if (
+                      await mergeIntoIntegration(
+                        run,
+                        path,
+                        fetched,
+                        `Merge ${settings.push}/${target}`,
+                        `${settings.push}/${target} conflicts with local ${target}`,
+                        `Reconcile ${settings.push}/${target} with local ${target}, then submit again.`,
+                      )
                     )
-                  )
-                    return
+                      return
+                  }
                 }
               }
               await step(run, 'merging')
@@ -843,6 +1054,17 @@ export function createLander(
             )
           }
           const { base, integrated, refs } = checkedIntegration
+          const weight = await landingWeight(source, base, integrated)
+          const firstFastForwardCandidate: Landed = {
+            sha: integrated,
+            base,
+            commits: lines(await git(source, 'log', '--oneline', `${base}..${integrated}`)),
+            paths: lines(await git(source, 'diff', '--name-only', base, integrated)),
+            ...(refs?.length ? { refs } : {}),
+            ...(weight ? { weight } : {}),
+          }
+          if (settings.pr)
+            return await prReport(run, settings, firstFastForwardCandidate, integrated)
           await step(run, 'fast-forwarding')
           let refused: string | undefined
           const moved = await serializeSourceWrites(source, async () => {
@@ -877,15 +1099,6 @@ export function createLander(
           if (moved) {
             if (attempt < maxTargetMoveAttempts) return retry(run)
             return fail(run, `${target} kept moving during ${maxTargetMoveAttempts} attempts.`)
-          }
-          const weight = await landingWeight(source, base, integrated)
-          const firstFastForwardCandidate: Landed = {
-            sha: integrated,
-            base,
-            commits: lines(await git(source, 'log', '--oneline', `${base}..${integrated}`)),
-            paths: lines(await git(source, 'diff', '--name-only', base, integrated)),
-            ...(refs?.length ? { refs } : {}),
-            ...(weight ? { weight } : {}),
           }
           let landed = firstFastForwardCandidate
           await runtime.commit(async (tx) => {
@@ -933,20 +1146,23 @@ export function createLander(
           context,
         )
         const starter = await after.starter(branch, context)
+        const pr = outcome.pullRequest !== undefined
         await runtime.commit(async (tx) => {
           let concludedInThisCommit = false
           const index = await tx.doc(Workspaces, ROOT_CONVERSATION_ID)
-          const newerSubmissionQueued = index.queue.some((item) => item.conversationId === branch)
-          if (newerSubmissionQueued) delete index.items[String(branch)].landedOpen
-          else if (await after.working(tx, branch))
-            index.items[String(branch)].landedOpen = { submission: id }
-          else
-            try {
-              await after.conclude(tx, branch)
-              concludedInThisCommit = true
-            } catch (error) {
-              host.notice(`Not concluding #${branch} after landing: ${String(error)}`)
-            }
+          if (!pr) {
+            const newerSubmissionQueued = index.queue.some((item) => item.conversationId === branch)
+            if (newerSubmissionQueued) delete index.items[String(branch)].landedOpen
+            else if (await after.working(tx, branch))
+              index.items[String(branch)].landedOpen = { submission: id }
+            else
+              try {
+                await after.conclude(tx, branch)
+                concludedInThisCommit = true
+              } catch (error) {
+                host.notice(`Not concluding #${branch} after landing: ${String(error)}`)
+              }
+          }
           return {
             status: 'running',
             checkpoint: {
@@ -956,6 +1172,7 @@ export function createLander(
               headline,
               outcome,
               concluded: concludedInThisCommit,
+              ...(pr ? { pr: true } : {}),
               ...(starter !== undefined && starter !== branch ? { starter } : {}),
             },
           }
@@ -968,10 +1185,13 @@ export function createLander(
           headline,
           outcome,
           concluded: conclusionCommitted,
+          pr,
           starter,
         } = task.state.checkpoint
         const entry = { kind: LanderReportEntry.kind, data: { id, outcome } }
-        const content = `${headline}\nDiverged: ${outcome.divergence}\n${conclusionCommitted ? `#${conversationId} is concluded.` : `#${conversationId} still has work under way; it reports when it stops and is concluded once a run ends with nothing under way.`}`
+        const content = pr
+          ? `${headline}\nDiverged: ${outcome.divergence}\n#${conversationId} stays open for review feedback; it re-submits to update the pull request.`
+          : `${headline}\nDiverged: ${outcome.divergence}\n${conclusionCommitted ? `#${conversationId} is concluded.` : `#${conversationId} still has work under way; it reports when it stops and is concluded once a run ends with nothing under way.`}`
         const owner =
           starter === undefined
             ? undefined
@@ -979,7 +1199,7 @@ export function createLander(
         const to = owner === undefined ? undefined : await runtime.conversation(owner, context)
         await runtime.commit(async (tx) => {
           if (to && (await after.ownerIn(tx, to.id)) !== to.id) return undefined
-          if (to && conclusionCommitted)
+          if (to && (conclusionCommitted || pr))
             await to.admit(tx, {
               type: 'input',
               content,

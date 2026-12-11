@@ -12,7 +12,7 @@ import {
 } from '@earendil-works/pi-durable'
 import { CodingTools } from '@earendil-works/pi-durable/tools'
 import type { ConversationId, JsonObject, Submission, Tx } from '@earendil-works/pi-durable'
-import { afterAll, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import { context, prepareHarness } from '../../../../server/harness.ts'
 import { Metadata } from '../../../../server/metadata.ts'
 import { eventLog, eventStatusReader } from '../../../../server/events.ts'
@@ -26,7 +26,7 @@ import { exec } from '../../../../lib/exec.ts'
 import { setup } from '../../setup.ts'
 import type { LanderEntry, WorkspaceIndex } from '../../types.ts'
 import { createLander, landerCheckout, landerPath } from '../../lander.ts'
-import { CheckCache, CheckRan, SubmissionFailed, SubmissionLanded } from '../../api.ts'
+import { CheckCache, CheckRan, PrOpened, SubmissionFailed, SubmissionLanded } from '../../api.ts'
 import lineage, { startBranch } from '../../../lineage/server.ts'
 import {
   actions as conversationActions,
@@ -59,6 +59,39 @@ vi.setConfig({ maxConcurrency: 16 })
 const cleanup: (() => Promise<void>)[] = []
 afterAll(async () => {
   await Promise.all(cleanup.splice(0).map((close) => close()))
+})
+/** A fake `gh` on PATH for PR-mode landings; logs its argv and the GH_TOKEN it was given per repository, stubs list/create/edit/view and fails when marked unauthenticated. */
+let ghDir = ''
+beforeAll(async () => {
+  ghDir = await temp('ultimate-fake-gh-')
+  await writeFile(
+    join(ghDir, 'gh'),
+    `#!/bin/sh
+echo "$@" >> .ult-gh-log
+[ -n "$GH_TOKEN" ] && echo "$GH_TOKEN" >> .ult-gh-token
+if [ -f .ult-gh-fail ]; then
+  echo 'To get started with GitHub CLI, please run: gh auth login' >&2
+  exit 1
+fi
+case "$1" in
+  pr)
+    case "$2" in
+      list) if [ -f .ult-pr-exists ]; then echo 1; fi ;;
+      create) echo 'https://github.com/test/repo/pull/1'; touch .ult-pr-exists ;;
+      edit) ;;
+      view)
+        case "$*" in
+          *state,mergeCommit*) if [ -f .ult-pr-state ]; then cat .ult-pr-state; else echo '{"state":"OPEN","mergeCommit":null,"isDraft":false,"mergeable":"MERGEABLE"}'; fi ;;
+          *) echo 'https://github.com/test/repo/pull/1' ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${ghDir}:${process.env.PATH}`
 })
 /** A repository with base.txt and a worktree `worker` definition, made once and copied for each test. */
 let template: Promise<string> | undefined
@@ -2802,4 +2835,540 @@ it.concurrent('checks stale references in the project subdirectory rather than t
   const [report] = await submitted(f, id)
   expect(report).toContain('Stale reference: AGENTS.md:1: `docs/gone.md` does not exist')
   expect(report).not.toContain('missing-at-root.md')
+})
+
+it.concurrent('merges what landed on the push remote, not the fetch remote, when they split', async () => {
+  const paths = await repository()
+  const fetchRemote = join(paths.directory, 'fetch.git')
+  const pushRemote = join(paths.directory, 'push.git')
+  await git(paths.directory, 'init', '-q', '--bare', '-b', 'main', fetchRemote)
+  await git(paths.directory, 'init', '-q', '--bare', '-b', 'main', pushRemote)
+  await git(paths.projectRoot, 'remote', 'add', 'origin', fetchRemote)
+  await git(paths.projectRoot, 'remote', 'set-url', '--push', 'origin', pushRemote)
+  await git(paths.projectRoot, 'push', '-q', 'origin', 'main')
+  // The push remote's main advances with a commit that conflicts with nothing.
+  const pushClone = join(paths.directory, 'push-clone')
+  await git(paths.directory, 'clone', '-q', pushRemote, pushClone)
+  await git(pushClone, 'config', 'user.email', 'test@example.com')
+  await git(pushClone, 'config', 'user.name', 'Test')
+  await commit(pushClone, 'push.txt')
+  await git(pushClone, 'push', '-q', 'origin', 'main')
+  // The fetch remote's main advances with a commit that conflicts with the submitted branch.
+  const fetchClone = join(paths.directory, 'fetch-clone')
+  await git(paths.directory, 'clone', '-q', pushRemote, fetchClone)
+  await git(fetchClone, 'config', 'user.email', 'test@example.com')
+  await git(fetchClone, 'config', 'user.name', 'Test')
+  await writeFile(join(fetchClone, 'base.txt'), 'fetch')
+  await git(fetchClone, 'commit', '-qam', 'fetch')
+  await git(fetchClone, 'push', '-q', fetchRemote, 'main')
+
+  const f = await lander({ push: 'origin' }, paths)
+  const id = await f.create()
+  await f.service.ready(id, context)
+  const workspace = (await f.service.get(id, context))!
+  await writeFile(join(workspace.path, 'base.txt'), 'workspace')
+  await git(workspace.path, 'commit', '-qam', 'workspace')
+  await f.service.submit(id, 'None', context)
+  const [report] = await submitted(f, id)
+  expect(report).toContain('landed as')
+  expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(
+    await git(pushRemote, 'rev-parse', 'main'),
+  )
+  expect(await readFile(join(f.projectRoot, 'base.txt'), 'utf8')).toBe('workspace')
+  expect(await readFile(join(f.projectRoot, 'push.txt'), 'utf8')).toBe('push.txt')
+})
+
+const ghCalls = async (projectRoot: string) =>
+  (await readFile(join(projectRoot, '.ult-gh-log'), 'utf8').catch(() => ''))
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+const ghTokens = async (projectRoot: string) =>
+  (await readFile(join(projectRoot, '.ult-gh-token'), 'utf8').catch(() => ''))
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+
+const index = (f: Awaited<ReturnType<typeof fixture>>) =>
+  f.opened.harness.snapshot(Workspaces, ROOT_CONVERSATION_ID, context)
+
+const pendingPr = async (f: Awaited<ReturnType<typeof fixture>>) =>
+  Object.values((await index(f))!.pendingPrs)[0]
+
+const setPrState = (f: Awaited<ReturnType<typeof fixture>>, state: object) =>
+  writeFile(join(f.projectRoot, '.ult-pr-state'), JSON.stringify(state))
+
+const mergedPrState = (oid: string | null) => ({
+  state: 'MERGED',
+  mergeCommit: oid === null ? null : { oid },
+  isDraft: false,
+  mergeable: 'MERGEABLE',
+})
+
+/** A merge commit on the bare target whose tree is `tree`, as a squash or merge commit on GitHub. */
+async function mergeOnto(bare: string, tree: string) {
+  const base = await git(bare, 'rev-parse', 'main')
+  const merge = await git(
+    bare,
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.com',
+    'commit-tree',
+    tree,
+    '-p',
+    base,
+    '-m',
+    'merge the pull request',
+  )
+  await git(bare, 'update-ref', 'refs/heads/main', merge)
+  return merge
+}
+
+/** `origin` as a host the lander can push to through a fake ssh serving the local bare repo. */
+async function sshRemote(paths: Awaited<ReturnType<typeof repository>>) {
+  const ssh = join(paths.directory, 'ssh')
+  await writeFile(
+    ssh,
+    `#!/bin/sh
+for last do :; done
+cd '${paths.directory}' || exit 1
+exec sh -c "$last"
+`,
+    { mode: 0o755 },
+  )
+  await git(paths.projectRoot, 'remote', 'set-url', 'origin', 'git@localhost:remote.git')
+  await git(paths.projectRoot, 'config', 'core.sshCommand', ssh)
+}
+
+/** A branch with a bare origin remote, real conclude/release, lineage and the root as its starter. */
+async function prConcluding() {
+  const { paths, bare } = await withRemote()
+  const f = await lander({ pr: {} }, paths, true)
+  f.host.implement(
+    ConversationsApi,
+    conversations({
+      concluded: async () => new Set<ConversationId>(),
+      subject: async () => ({}),
+      concludeIn: (tx, ids, by) => concludeIn(f.host, tx, ids, by),
+      concludedIn,
+      concludedOnceIn,
+      ownerIn,
+    }),
+  )
+  f.prepared.registry.install(lineage(f.host))
+  const id = await f.create()
+  await f.service.ready(id, context)
+  await commit((await f.service.get(id, context))!.path, 'pr.txt')
+  await f.opened.harness.commit(async (tx) => {
+    ;(await tx.doc(Started, id)).by = ROOT_CONVERSATION_ID
+  }, context)
+  return { f, id, bare }
+}
+
+it.concurrent('opens a pull request instead of merging, leaves the target and branch open, and wakes the starter', async () => {
+  const { f, id, bare } = await prConcluding()
+  const before = await git(f.projectRoot, 'rev-parse', 'main')
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  const [report] = await submitted(f, id)
+  expect(report).toContain('Opened pull request https://github.com/test/repo/pull/1 on main.')
+  expect(report).toContain('main was not merged.')
+  const result = (await f.opened.harness.snapshot(Workspaces, ROOT_CONVERSATION_ID, context))!
+    .results[submission]
+  expect(result).toMatchObject({
+    outcome: 'landed',
+    pullRequest: 'https://github.com/test/repo/pull/1',
+    prBranch: `ultimate/pr-${id}`,
+  })
+  // The PR head is the integrated commit, pushed to the stable branch; the local target never moved.
+  expect(await git(bare, 'rev-parse', `ultimate/pr-${id}`)).toBe(result.sha)
+  expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(before)
+  // The branch stays open for review feedback, its checkout still ready.
+  expect(await concludedIds(f)).not.toContain(id)
+  expect((await f.service.get(id, context))!.state).toBe('ready')
+  await f.opened.root.waitForIdle(context)
+  const starter = (await f.opened.root.context(context)).entries.filter(
+    (entry) => entry.kind === 'workspaces.lander-report',
+  )
+  expect(starter).toHaveLength(1)
+  expect(JSON.stringify(starter[0].model)).toContain('stays open for review feedback')
+})
+
+it.concurrent('a fix round after review updates the same pull request in place', async () => {
+  const { f, id, bare } = await prConcluding()
+  await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const first = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  await commit((await f.service.get(id, context))!.path, 'review-fix.txt')
+  await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const calls = (await ghCalls(f.projectRoot)).join(' ')
+  expect(calls).toContain('pr edit 1')
+  expect(calls).toContain('pr view 1')
+  expect(await git(bare, 'rev-parse', `ultimate/pr-${id}`)).not.toBe(first)
+  expect(await concludedIds(f)).not.toContain(id)
+  expect((await f.service.get(id, context))!.state).toBe('ready')
+})
+
+it.concurrent('a failing check in PR mode pushes nothing and opens no pull request', async () => {
+  const { paths, bare } = await withRemote()
+  const f = await lander({ pr: {}, checks: ['false'] }, paths)
+  const id = await f.create()
+  await f.service.ready(id, context)
+  await commit((await f.service.get(id, context))!.path)
+  await f.service.submit(id, 'None', context)
+  const [report] = await submitted(f, id)
+  expect(report).toContain('was not landed: check failed: false')
+  expect(await ghCalls(f.projectRoot)).toHaveLength(0)
+  expect(await git(bare, 'rev-parse', `ultimate/pr-${id}`).catch(() => '')).toBe('')
+  expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(await git(bare, 'rev-parse', 'main'))
+})
+
+/** A PR-mode fixture whose origin resolves credentials through a configured helper, like `prConcluding` but with a host remote. */
+async function credentialPr(credential: string | undefined, unauthenticated: boolean) {
+  const { paths, bare } = await withRemote()
+  await sshRemote(paths)
+  if (credential) await git(paths.projectRoot, 'config', 'credential.helper', credential)
+  if (unauthenticated) await writeFile(join(paths.projectRoot, '.ult-gh-fail'), '')
+  const f = await lander({ pr: {} }, paths, true)
+  f.host.implement(
+    ConversationsApi,
+    conversations({
+      concluded: async () => new Set<ConversationId>(),
+      subject: async () => ({}),
+      concludeIn: (tx, ids, by) => concludeIn(f.host, tx, ids, by),
+      concludedIn,
+      concludedOnceIn,
+      ownerIn,
+    }),
+  )
+  f.prepared.registry.install(lineage(f.host))
+  const id = await f.create()
+  await f.service.ready(id, context)
+  await commit((await f.service.get(id, context))!.path, 'pr.txt')
+  await f.opened.harness.commit(async (tx) => {
+    ;(await tx.doc(Started, id)).by = ROOT_CONVERSATION_ID
+  }, context)
+  return { f, id, bare }
+}
+
+it.concurrent('hands gh the credential helper password as GH_TOKEN, and keeps it out of the report', async () => {
+  const { f, id } = await credentialPr(
+    '!f() { echo username=u; echo password=sekrit-token; }; f',
+    false,
+  )
+  await f.service.submit(id, 'None', context)
+  const [report] = await submitted(f, id)
+  expect(report).toContain('Opened pull request https://github.com/test/repo/pull/1 on main.')
+  expect(new Set(await ghTokens(f.projectRoot))).toEqual(new Set(['sekrit-token']))
+  expect(report).not.toContain('sekrit-token')
+  expect(report).not.toContain('password=')
+})
+
+it.concurrent('without a credential fails loudly naming both fixes and leaks nothing', async () => {
+  const { f, id } = await credentialPr(undefined, true)
+  await f.service.submit(id, 'None', context)
+  const [report] = await submitted(f, id)
+  expect(report).toContain('was not landed: opening the pull request failed')
+  expect(report).toContain('gh auth login')
+  expect(report).toContain('configure a credential helper')
+  expect(await ghTokens(f.projectRoot)).toHaveLength(0)
+  expect(report).not.toContain('Device not configured')
+  expect(report).not.toContain('password=')
+})
+
+async function prWatcher() {
+  const { paths, bare } = await withRemote()
+  const f = await lander({ pr: {} }, paths, true)
+  f.host.implement(
+    ConversationsApi,
+    conversations({
+      concluded: async () => new Set<ConversationId>(),
+      subject: async () => ({}),
+      concludeIn: (tx, ids, by) => concludeIn(f.host, tx, ids, by),
+      concludedIn,
+      concludedOnceIn,
+      ownerIn,
+    }),
+  )
+  const id = await f.create()
+  await f.service.ready(id, context)
+  await commit((await f.service.get(id, context))!.path, 'pr.txt')
+  await f.opened.harness.commit(async (tx) => {
+    ;(await tx.doc(Started, id)).by = ROOT_CONVERSATION_ID
+  }, context)
+  return { f, id, bare }
+}
+
+it.concurrent('advances the clone, records the merge sha, and emits once', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const pushedTip = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  const before = await git(f.projectRoot, 'rev-parse', 'main')
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${pushedTip}^{tree}`))
+  expect(merge).not.toBe(pushedTip)
+  await setPrState(f, mergedPrState(merge))
+  const pending = await pendingPr(f)
+  await f.service.watch.tick()
+
+  expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(merge)
+  expect(merge).not.toBe(before)
+  const saved = (await index(f))!
+  expect(Object.values(saved.pendingPrs)).toHaveLength(0)
+  expect(saved.results[submission]).toMatchObject({ sha: merge, mergedAt: expect.any(Number) })
+  expect(saved.items[String(id)].landed).toBe(merge)
+  expect(await concludedIds(f)).toContain(id)
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(1)
+
+  await f.service.watch.reconcilePr(pending)
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(1)
+})
+
+it.concurrent('emits pr-opened with the review key when the pull request opens', async () => {
+  const { f, id } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const opened = await f.host.eventLog.recent({ events: [PrOpened] })
+  expect(opened).toHaveLength(1)
+  expect(opened[0].data).toMatchObject({
+    submission,
+    conversationId: id,
+    number: 1,
+    url: 'https://github.com/test/repo/pull/1',
+    toDoKey: `pr-review:${id}`,
+  })
+})
+
+it.concurrent('reconciles the pending PR of one conversation', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const pushedTip = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${pushedTip}^{tree}`))
+  await setPrState(f, mergedPrState(merge))
+  await f.service.watch.reconcileConversation(id)
+
+  expect((await index(f))!.results[submission]).toMatchObject({
+    sha: merge,
+    mergedAt: expect.any(Number),
+  })
+  expect(Object.values((await index(f))!.pendingPrs)).toHaveLength(0)
+})
+
+it.concurrent('a rebase merge with no merge commit falls back to the fetched target tip', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const pushedTip = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${pushedTip}^{tree}`))
+  await setPrState(f, mergedPrState(null))
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  expect((await index(f))!.results[submission]).toMatchObject({
+    sha: merge,
+    mergedAt: expect.any(Number),
+  })
+  expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(merge)
+})
+
+it.concurrent('keeps the pull request pending while the fetched target does not contain the merge commit', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const pushedTip = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  const tree = await git(bare, 'rev-parse', `${pushedTip}^{tree}`)
+  const merge = await git(
+    bare,
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.com',
+    'commit-tree',
+    tree,
+    '-p',
+    await git(bare, 'rev-parse', 'main'),
+    '-m',
+    'merge the pull request',
+  )
+  await setPrState(f, mergedPrState(merge))
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const saved = (await index(f))!
+  expect(Object.values(saved.pendingPrs)).toHaveLength(1)
+  expect(saved.results[submission].mergedAt).toBeUndefined()
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(0)
+})
+
+it.concurrent('advances to the merge commit when the fetched target is ahead of it', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const pushedTip = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${pushedTip}^{tree}`))
+  const later = await git(
+    bare,
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.com',
+    'commit-tree',
+    await git(bare, 'rev-parse', `${merge}^{tree}`),
+    '-p',
+    merge,
+    '-m',
+    'a later commit',
+  )
+  await git(bare, 'update-ref', 'refs/heads/main', later)
+  await setPrState(f, mergedPrState(merge))
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const saved = (await index(f))!
+  expect(saved.results[submission]).toMatchObject({ sha: merge, mergedAt: expect.any(Number) })
+  expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(merge)
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(1)
+})
+
+it.concurrent('defers a clean merge while a re-submit is queued for the conversation', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const pushedTip = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${pushedTip}^{tree}`))
+  await setPrState(f, mergedPrState(merge))
+  await f.opened.harness.commit(async (tx) => {
+    const idx = await tx.doc(Workspaces, ROOT_CONVERSATION_ID)
+    const at = (await tx.scanEntries({ conversationId: id }, 1)).items[0].id
+    idx.queue.push({
+      id: 'resubmit',
+      conversationId: id,
+      source: idx.items[String(id)].source,
+      target: 'main',
+      tip: pushedTip,
+      at,
+      divergence: 'None',
+      state: 'landing',
+      steps: [],
+    })
+  }, context)
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const saved = (await index(f))!
+  expect(Object.values(saved.pendingPrs)).toHaveLength(1)
+  expect(saved.results[submission].mergedAt).toBeUndefined()
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(0)
+})
+
+it.concurrent('reports a divergence when the merged tree was never tested here', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const base = await git(bare, 'rev-parse', 'main')
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${base}^{tree}`))
+  await setPrState(f, mergedPrState(merge))
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const saved = (await index(f))!
+  expect(saved.results[submission]).toMatchObject({
+    sha: merge,
+    mergedAt: expect.any(Number),
+    divergence: 'the landed tree was never tested here',
+  })
+  expect(saved.items[String(id)].landed).toBe(merge)
+  const landed = await f.host.eventLog.recent({ events: [SubmissionLanded] })
+  expect(landed).toHaveLength(1)
+  expect(landed[0].data.divergence).toBe('the landed tree was never tested here')
+})
+
+it.concurrent('does not mark the previous content landed while a fix round is still recording', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const worktree = (await f.service.get(id, context))!.path
+  const newer = await commit(worktree, 'fix.txt')
+  await git(
+    f.projectRoot,
+    'push',
+    '-q',
+    'origin',
+    `${newer}:refs/heads/ultimate/pr-${id}`,
+    '--force',
+  )
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${newer}^{tree}`))
+  await setPrState(f, mergedPrState(merge))
+  await f.opened.harness.commit(async (tx) => {
+    const idx = await tx.doc(Workspaces, ROOT_CONVERSATION_ID)
+    const at = (await tx.scanEntries({ conversationId: id }, 1)).items[0].id
+    idx.queue.push({
+      id: 'resubmit',
+      conversationId: id,
+      source: idx.items[String(id)].source,
+      target: 'main',
+      tip: newer,
+      at,
+      divergence: 'None',
+      state: 'landing',
+      steps: [],
+    })
+  }, context)
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const saved = (await index(f))!
+  expect(Object.values(saved.pendingPrs)).toHaveLength(1)
+  expect(saved.results[submission].mergedAt).toBeUndefined()
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(0)
+})
+
+it.concurrent('reports a gh failure once and keeps the pull request pending', async () => {
+  const { f, id } = await prWatcher()
+  await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  await writeFile(join(f.projectRoot, '.ult-gh-fail'), '')
+  await f.service.watch.reconcilePr(await pendingPr(f))
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const watcherNotices = f.notice.mock.calls.filter((call) => call[0].includes('PR #1 watcher'))
+  expect(watcherNotices).toHaveLength(1)
+  expect(Object.values((await index(f))!.pendingPrs)).toHaveLength(1)
+})
+
+it.concurrent('emits failure and stops watching when the pull request closes without merging', async () => {
+  const { f, id } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  await setPrState(f, { state: 'CLOSED', mergeCommit: null, isDraft: false, mergeable: 'UNKNOWN' })
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const saved = (await index(f))!
+  expect(Object.values(saved.pendingPrs)).toHaveLength(0)
+  expect(saved.results[submission]).toMatchObject({
+    outcome: 'failed',
+    reason: 'the pull request was closed without merging',
+  })
+  expect(await f.host.eventLog.recent({ events: [SubmissionFailed] })).toHaveLength(1)
+})
+
+it.concurrent('records a divergence and leaves the clone alone when it has local commits', async () => {
+  const { f, id, bare } = await prWatcher()
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  await submitted(f, id)
+  const pushedTip = await git(bare, 'rev-parse', `ultimate/pr-${id}`)
+  await writeFile(join(f.projectRoot, 'local.txt'), 'local')
+  await git(f.projectRoot, 'add', 'local.txt')
+  await git(f.projectRoot, 'commit', '-m', 'local commit')
+  const local = await git(f.projectRoot, 'rev-parse', 'main')
+  const merge = await mergeOnto(bare, await git(bare, 'rev-parse', `${pushedTip}^{tree}`))
+  await setPrState(f, mergedPrState(merge))
+  await f.service.watch.reconcilePr(await pendingPr(f))
+
+  const saved = (await index(f))!
+  expect(Object.values(saved.pendingPrs)).toHaveLength(0)
+  expect(saved.results[submission]).toMatchObject({
+    sha: merge,
+    mergedAt: expect.any(Number),
+    divergence: 'the clone has local commits on main; pull it yourself',
+  })
+  expect(saved.items[String(id)].landed).toBeUndefined()
+  expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(local)
+  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(0)
 })

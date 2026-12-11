@@ -38,6 +38,7 @@ import {
   landerSettings,
   log,
 } from './lander.ts'
+import { createPrWatch } from './pr-watch.ts'
 import type {
   LandResult,
   SubmitResult,
@@ -52,11 +53,25 @@ import { checkpointEvery } from '../../shared/checkpoint.ts'
 export const Workspaces = defineDoc<WorkspaceIndex>({
   kind: WorkspacesDoc.kind,
   checkpointWhen: checkpointEvery(100),
-  version: 4,
+  version: 5,
   scope: 'conversation',
   history: 'latest',
   fork: 'initial',
-  initial: () => ({ items: {}, queue: [], landers: {}, landerConversations: {}, results: {} }),
+  initial: () => ({
+    items: {},
+    queue: [],
+    pendingPrs: {},
+    landers: {},
+    landerConversations: {},
+    results: {},
+  }),
+  migrate: (value, from) =>
+    from < 5
+      ? {
+          ...(value as WorkspaceIndex),
+          pendingPrs: (value as Partial<WorkspaceIndex>).pendingPrs ?? {},
+        }
+      : (value as WorkspaceIndex),
 })
 export async function landingPending(tx: Tx, id: ConversationId) {
   const index = await tx.doc(Workspaces, ROOT_CONVERSATION_ID)
@@ -200,13 +215,22 @@ export function workspaces(host: Host) {
   )
   const working = async (tx: Tx, id: ConversationId) =>
     (await host.want(Branches)?.working(tx, id)) ?? false
+  const conclude = async (tx: Tx, id: ConversationId) =>
+    void (await host.need(ConversationsApi).concludeIn(tx, [id], 'landing'))
   const Lander = createLander(host, Workspaces, serializeSourceWrites, {
     starter: async (id, context) => host.want(Branches)?.starter(id, context),
     working,
-    conclude: async (tx, id) =>
-      void (await host.need(ConversationsApi).concludeIn(tx, [id], 'landing')),
+    conclude,
     ownerIn: (tx, id) => host.need(ConversationsApi).ownerIn(tx, id),
     release: (id, context) => release([id], context),
+  })
+  const watch = createPrWatch({
+    host,
+    doc: Workspaces,
+    serializeSourceWrites,
+    working,
+    conclude,
+    release,
   })
   async function settleLanded(
     id: ConversationId,
@@ -920,6 +944,7 @@ export function workspaces(host: Host) {
   return {
     Preparation,
     Lander,
+    watch,
     resume,
     standLander,
     started: tasksStartedByThisModule,

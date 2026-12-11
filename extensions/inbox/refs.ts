@@ -16,6 +16,8 @@ export type Item = {
   at: number
   conversation?: ConversationId
   done?: number
+  /** The idempotency key it was added with, if any; a completion can name what it stood for. */
+  key?: string
 }
 /** `{ next, items }` on conversation 1: every open item and the last 50 done ones, oldest first. */
 export const InboxDoc = docRef<{ next: number; items: Item[] }>('todos')

@@ -2,6 +2,7 @@ import type { ConversationId, GenerationHooks, Tx } from '@earendil-works/pi-dur
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
 import { expect, it } from 'vitest'
 import inboxExtension, {
+  actions,
   add,
   append,
   Inbox,
@@ -203,4 +204,52 @@ it('keeps each reported failed run as a failure item', async () => {
   expect(await list(tx)).toMatchObject([
     { id: 1, kind: 'failure', owner: 'user', conversation: 4, text: '#4 "Fix" failed: no model' },
   ])
+})
+
+it('adds a review to-do keyed by branch when a pull request opens', async () => {
+  const { tx } = fakeTx()
+  const reactors = new Map<string, (tx: Tx, event: { data: unknown }) => Promise<unknown>>()
+  inboxExtension(
+    createTestExtensionHost({
+      onOpen: () => {},
+      react: (_name: string, _events: unknown, handler: unknown) =>
+        void reactors.set(_name, handler as never),
+    }),
+  )
+  const opened = reactors.get('pr-to-do')!
+  const event = {
+    data: { number: 7, url: 'https://github.com/o/r/pull/7', toDoKey: 'pr-review:42' },
+  }
+  await opened(tx, event)
+  expect(await list(tx)).toEqual([
+    expect.objectContaining({
+      text: 'Review pull request #7: https://github.com/o/r/pull/7',
+      owner: 'user',
+      key: 'pr-review:42',
+    }),
+  ])
+  // The same event again (a re-submit) adds nothing.
+  await opened(tx, event)
+  expect(await list(tx)).toHaveLength(1)
+})
+
+it('emits the review-done event when a keyed to-do is ticked, not for a plain one', async () => {
+  const { tx } = fakeTx()
+  const emitted: { name: string; data: unknown }[] = []
+  const host = createTestExtensionHost({
+    implement: () => {},
+    onOpen: () => {},
+    harness: () => ({ commit: (fn: (tx: Tx) => unknown) => fn(tx) }),
+    emit: async (_tx: unknown, event: { name: string }, data: unknown) => {
+      emitted.push({ name: event.name, data })
+    },
+    react: () => {},
+  })
+  inboxExtension(host)
+  const keyed = await add(tx, 'Review pull request #7', 'user', 'pr-review:42')
+  await actions.done({ id: keyed.id }, { host } as never)
+  expect(emitted).toEqual([{ name: 'workspaces.pr-review-done', data: { key: 'pr-review:42' } }])
+  const plain = await add(tx, 'Plain', 'user')
+  await actions.done({ id: plain.id }, { host } as never)
+  expect(emitted).toHaveLength(1)
 })

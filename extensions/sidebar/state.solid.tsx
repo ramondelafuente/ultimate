@@ -38,6 +38,7 @@ export type SidebarConversation = ConversationSummary & { workspace?: Workspace 
 const emptyWorkspaces: WorkspaceIndex = {
   items: {},
   queue: [],
+  pendingPrs: {},
   landers: {},
   landerConversations: {},
   results: {},

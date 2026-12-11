@@ -100,6 +100,23 @@ export const SubmissionFailed = defineEvent<{
   reason: string
 }>('workspaces.landing-failed', { fails: 'workspaces.landed' })
 /**
+ * The lander recorded a pull request for a submission (opening it, or updating an existing one on re-submit), in the
+ * commit that recorded the pending PR. React to it to ensure the review to-do exists; `toDoKey` is the idempotency
+ * key for that to-do, stable across re-submits of the same branch.
+ */
+export const PrOpened = defineEvent<{
+  submission: string
+  conversationId: ConversationId
+  number: number
+  url: string
+  toDoKey: string
+}>('workspaces.pr-opened')
+/**
+ * A to-do carrying a `key` was marked done. The inbox emits it with the key the to-do was added with, so `workspaces`
+ * reacts to the keys it names (`pr-review:<conversationId>`) and checks that PR immediately.
+ */
+export const PrReviewDone = defineEvent<{ key: string }>('workspaces.pr-review-done')
+/**
  * The lander ran check `command` on submission `submission`: `passed`, `failed` or `timeout` (a watchdog stopped it),
  * taking `ms`. Emitted in the commit that logs its result; a crash before that commit runs the check again, as the
  * lander log shows it.

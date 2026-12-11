@@ -123,6 +123,7 @@ it('replaces running checks as results arrive, leaving their unfinished siblings
     const value: WorkspaceIndex = {
       items: {},
       results: {},
+      pendingPrs: {},
       landers: {},
       landerConversations: {},
       queue: [

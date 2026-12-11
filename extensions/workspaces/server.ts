@@ -24,7 +24,7 @@ import type { ActionContext } from '../../server/actions.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { DEFAULT_DRAIN_TIMEOUT_MS } from '../../shared/protocol.ts'
 import { ConversationsApi, Release } from '../conversations/api.ts'
-import { Branches, CheckCache, WorkspacesApi } from './api.ts'
+import { Branches, CheckCache, PrReviewDone, WorkspacesApi } from './api.ts'
 import {
   DiskAction,
   GithubAction,
@@ -40,6 +40,9 @@ import {
 import type { GithubRepo } from './refs.ts'
 import { githubRepo, readGithubRepo } from '../../lib/project-identity.ts'
 import { sweepChecks } from './lander.ts'
+import { PR_TICK } from './pr-watch.ts'
+import { prReviewConversation } from './pr-review.ts'
+import { every, deadline, nextTurn } from '../../lib/timers.shared.ts'
 import { landingPending, Workspaces, workspaces } from './workspaces.ts'
 import { rebuiltOnOpen } from '../../lib/errors.shared.ts'
 export const order = -200
@@ -160,6 +163,37 @@ export default function workspaceExtension(host: ExtensionHost) {
   host.want(CheckCache)
   const conversations = host.need(ConversationsApi)
   const service = serviceFor(host)
+  const watching = host.resource<{ ticking?: Promise<void> }>('workspaces.pr-watch', () => ({}))
+  const reconciling = host.resource<Set<Promise<void>>>('workspaces.pr-reconcile', () => new Set())
+  const prTick = () => {
+    watching.ticking ??= service.watch
+      .tick()
+      .catch((error: unknown) => host.notice(`PR watcher: ${String(error)}`))
+      .finally(() => {
+        watching.ticking = undefined
+      })
+  }
+  const cancelStart = deadline(30_000, prTick)
+  const stopWatching = every(PR_TICK, prTick)
+  host.react('pr-review-done', [PrReviewDone], (_tx, { data }) => {
+    const conversationId = prReviewConversation(data.key)
+    if (conversationId === undefined) return
+    nextTurn(() => {
+      const done = service.watch
+        .reconcileConversation(conversationId)
+        .catch((error: unknown) => host.notice(`PR watcher: ${String(error)}`))
+        .finally(() => {
+          reconciling.delete(done)
+        })
+      reconciling.add(done)
+    })
+  })
+  host.onClose(async () => {
+    cancelStart()
+    stopWatching()
+    await watching.ticking
+    await Promise.all(reconciling)
+  })
   host.implement(WorkspacesApi, {
     ...service,
     git,
