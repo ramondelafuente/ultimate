@@ -333,7 +333,7 @@ export const failure = (error: unknown) => {
     .trim()
     .slice(-3000)
 }
-const installHint =
+export const installHint =
   'pnpm install failed in the host clone: run `pnpm install --frozen-lockfile` there before restarting.'
 const remote = (cwd: string, signal: AbortSignal, ...args: string[]) =>
   git({ cwd, signal, timeout: slowGitTimeoutMs }, ...args)
@@ -348,6 +348,18 @@ const remoteCredentialTarget = (url: string): { protocol: string; host: string }
   return parsed.hostname
     ? { protocol: parsed.protocol.replace(/:$/, ''), host: parsed.hostname }
     : undefined
+}
+
+export const ghRepo = (url: string): string | undefined => {
+  const ownerName = (path: string) => path.replace(/^\/+|\/+$/g, '').replace(/\.git$/, '')
+  const scpLike = /^(?:(?:[^@/]+)@)?([^:/]+):(.+)$/.exec(url)
+  if (scpLike && !/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) {
+    const path = ownerName(scpLike[2])
+    return path.includes('/') ? path : undefined
+  }
+  if (!URL.canParse(url)) return undefined
+  const path = ownerName(new URL(url).pathname)
+  return path.includes('/') ? path : undefined
 }
 
 export const resolvePushUrl = async (cwd: string, signal: AbortSignal, remoteName: string) =>
@@ -679,6 +691,9 @@ export function createLander(
   const prReport = async (run: LandRun, settings: Settings, landed: Landed, sha: string) => {
     const pr = settings.pr!
     const prRemote = settings.push ?? 'origin'
+    const pushUrl = await resolvePushUrl(run.entry.source, run.runtime.signal, prRemote)
+    const repo = ghRepo(pushUrl)
+    const repoArgs = repo ? ['--repo', repo] : []
     const prBranch = `ultimate/pr-${run.entry.conversationId}`
     const base = pr.base ?? run.entry.target
     const subject = run.entry.subject ?? {}
@@ -699,7 +714,7 @@ export function createLander(
         run.entry.source,
         run.runtime.signal,
         'ls-remote',
-        prRemote,
+        pushUrl,
         `refs/heads/${prBranch}`,
       )
     } catch (error) {
@@ -714,7 +729,7 @@ export function createLander(
         run.runtime.signal,
         'push',
         '-q',
-        prRemote,
+        pushUrl,
         `${sha}:refs/heads/${prBranch}`,
         ...force,
       )
@@ -739,6 +754,7 @@ export function createLander(
       const listed = await gh([
         'pr',
         'list',
+        ...repoArgs,
         '--head',
         prBranch,
         '--state',
@@ -752,13 +768,27 @@ export function createLander(
         listed.stdout.trim() && listed.stdout.trim() !== 'null' ? listed.stdout.trim() : undefined
       if (existing) {
         number = Number(existing)
-        await gh(['pr', 'edit', existing, '--base', base, '--title', title, '--body', body])
-        url = (await gh(['pr', 'view', existing, '--json', 'url', '--jq', '.url'])).stdout.trim()
+        await gh([
+          'pr',
+          'edit',
+          existing,
+          ...repoArgs,
+          '--base',
+          base,
+          '--title',
+          title,
+          '--body',
+          body,
+        ])
+        url = (
+          await gh(['pr', 'view', existing, ...repoArgs, '--json', 'url', '--jq', '.url'])
+        ).stdout.trim()
       } else {
         url = (
           await gh([
             'pr',
             'create',
+            ...repoArgs,
             '--base',
             base,
             '--head',

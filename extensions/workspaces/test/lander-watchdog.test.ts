@@ -5,7 +5,7 @@ import { withAbortSignal } from '@earendil-works/chord/context'
 import { afterEach, expect, it, vi } from 'vitest'
 import { context } from '../../../server/harness.ts'
 import { runGroup } from '../../../lib/process-group.ts'
-import { landerSettings, limitsFor, runLanderCheck as run } from '../lander.ts'
+import { ghRepo, landerSettings, limitsFor, runLanderCheck as run } from '../lander.ts'
 
 vi.mock('../../../lib/process-group.ts', () => ({ runGroup: vi.fn<typeof runGroup>() }))
 const runLanderCheck = (
@@ -198,4 +198,12 @@ it('keeps the result of a check whose TMPDIR cannot be removed', async () => {
     if (left) await chmod(join(temp, left, 'locked'), 0o700)
     await rm(temp, { recursive: true, force: true })
   }
+})
+
+it('derives the gh repo from a GitHub push URL', () => {
+  expect(ghRepo('https://github.com/owner/repo.git')).toBe('owner/repo')
+  expect(ghRepo('git@github.com:owner/repo.git')).toBe('owner/repo')
+  expect(ghRepo('ssh://git@github.com/owner/repo.git')).toBe('owner/repo')
+  expect(ghRepo('git@localhost:remote.git')).toBeUndefined()
+  expect(ghRepo('/tmp/remote.git')).toBeUndefined()
 })

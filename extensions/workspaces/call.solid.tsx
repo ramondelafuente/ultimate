@@ -60,11 +60,18 @@ function StatusChip(props: { state: Submission }) {
             failed() ? 'text-error' : result().reason ? 'text-warning' : 'text-success'
           const landed = () =>
             result().commits?.length ? `Landed ${short(result().sha!)}` : 'Nothing new'
+          const pr = () =>
+            result().pullRequest
+              ? result().mergedAt
+                ? `pull request merged ${short(result().sha!)}`
+                : `opened a pull request ${result().pullRequest}`
+              : undefined
           return (
             <span class={cn(chip, color())}>
               {failed()
                 ? 'Not landed'
-                : `${landed()}${result().reason ? ' · push failed' : result().pushed ? ' · pushed' : ''}`}
+                : (pr() ??
+                  `${landed()}${result().reason ? ' · push failed' : result().pushed ? ' · pushed' : ''}`)}
             </span>
           )
         }}

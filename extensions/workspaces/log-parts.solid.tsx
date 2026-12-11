@@ -31,6 +31,10 @@ export const toneOf = (outcome: LanderOutcome): LandingTone =>
 
 export function headline(outcome: LanderOutcome, target?: string) {
   if (outcome.outcome === 'failed') return `Not landed: ${outcome.reason ?? 'failed'}`
+  if (outcome.pullRequest)
+    return outcome.mergedAt
+      ? `pull request merged ${short(outcome.sha!)}`
+      : `opened a pull request ${outcome.pullRequest}`
   const on = target ? ` on ${target}` : ''
   const landed = outcome.commits?.length
     ? `Landed ${short(outcome.sha!)}${on}`

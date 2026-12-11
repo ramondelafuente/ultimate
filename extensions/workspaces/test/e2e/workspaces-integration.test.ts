@@ -2878,6 +2878,49 @@ it.concurrent('merges what landed on the push remote, not the fetch remote, when
   expect(await readFile(join(f.projectRoot, 'push.txt'), 'utf8')).toBe('push.txt')
 })
 
+it.concurrent('PR mode pushes and opens the pull request on the push remote, not the fetch remote', async () => {
+  const paths = await repository()
+  const fetchRemote = join(paths.directory, 'fetch.git')
+  const pushRemote = join(paths.directory, 'owner', 'repo.git')
+  await mkdir(join(paths.directory, 'owner'), { recursive: true })
+  await git(paths.directory, 'init', '-q', '--bare', '-b', 'main', fetchRemote)
+  await git(paths.directory, 'init', '-q', '--bare', '-b', 'main', pushRemote)
+  await git(paths.projectRoot, 'remote', 'add', 'origin', fetchRemote)
+  await git(
+    paths.projectRoot,
+    'remote',
+    'set-url',
+    '--push',
+    'origin',
+    'git@localhost:owner/repo.git',
+  )
+  const ssh = join(paths.directory, 'ssh')
+  await writeFile(
+    ssh,
+    `#!/bin/sh
+for last do :; done
+cd '${paths.directory}' || exit 1
+exec sh -c "$last"
+`,
+    { mode: 0o755 },
+  )
+  await git(paths.projectRoot, 'config', 'core.sshCommand', ssh)
+  await git(paths.projectRoot, 'push', '-q', 'origin', 'main')
+
+  const f = await lander({ pr: {} }, paths)
+  const id = await f.create()
+  await f.service.ready(id, context)
+  await commit((await f.service.get(id, context))!.path, 'pr.txt')
+  const { id: submission } = await f.service.submit(id, 'None', context)
+  const [report] = await submitted(f, id)
+  expect(report).toContain('Opened pull request https://github.com/test/repo/pull/1 on main.')
+  const result = (await f.opened.harness.snapshot(Workspaces, ROOT_CONVERSATION_ID, context))!
+    .results[submission]
+  expect(await git(pushRemote, 'rev-parse', `ultimate/pr-${id}`)).toBe(result.sha)
+  expect(await git(fetchRemote, 'rev-parse', `ultimate/pr-${id}`).catch(() => '')).toBe('')
+  expect((await ghCalls(f.projectRoot)).join(' ')).toContain('--repo owner/repo')
+})
+
 const ghCalls = async (projectRoot: string) =>
   (await readFile(join(projectRoot, '.ult-gh-log'), 'utf8').catch(() => ''))
     .trim()
@@ -3346,6 +3389,12 @@ it.concurrent('emits failure and stops watching when the pull request closes wit
     reason: 'the pull request was closed without merging',
   })
   expect(await f.host.eventLog.recent({ events: [SubmissionFailed] })).toHaveLength(1)
+  await (await f.opened.harness.conversation(id, context))!.waitForIdle(context)
+  const request = await f.opened.harness.commit(
+    (tx) => tx.submissionByRequest(id, `pr:${submission}`),
+    context,
+  )
+  expect(request).toMatchObject({ type: 'input' })
 })
 
 it.concurrent('records a divergence and leaves the clone alone when it has local commits', async () => {
@@ -3370,5 +3419,7 @@ it.concurrent('records a divergence and leaves the clone alone when it has local
   })
   expect(saved.items[String(id)].landed).toBeUndefined()
   expect(await git(f.projectRoot, 'rev-parse', 'main')).toBe(local)
-  expect(await f.host.eventLog.recent({ events: [SubmissionLanded] })).toHaveLength(0)
+  const landed = await f.host.eventLog.recent({ events: [SubmissionLanded] })
+  expect(landed).toHaveLength(1)
+  expect(landed[0].data.divergence).toBe('the clone has local commits on main; pull it yourself')
 })

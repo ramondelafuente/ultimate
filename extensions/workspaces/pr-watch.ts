@@ -6,17 +6,15 @@ import { realpath } from 'node:fs/promises'
 import { exec } from '../../lib/exec.ts'
 import { contains, git, slowGitTimeoutMs } from '../../lib/git.ts'
 import { needsRestart as restartNeeded } from '../../lib/layers.ts'
+import { installOwed, installOwedPackages } from '../../lib/packages.ts'
 import type { ExtensionHost } from '../../server/extensions.ts'
 import { SubmissionFailed, SubmissionLanded } from './api.ts'
-import { failure, resolvePushUrl, resolveRemoteCredential } from './lander.ts'
+import { failure, installHint, resolvePushUrl, resolveRemoteCredential } from './lander.ts'
 import type { PendingPr, WorkspaceIndex } from './types.ts'
 
 export const PR_TICK = 5 * 60_000
 
-type Host = Pick<
-  ExtensionHost,
-  'harness' | 'notice' | 'emit' | 'ultimateRoot' | 'extensions' | 'metadata'
->
+type Host = Pick<ExtensionHost, 'harness' | 'notice' | 'emit' | 'ultimateRoot' | 'metadata'>
 
 type GhPrState = {
   state: string
@@ -117,6 +115,18 @@ export function createPrWatch(options: {
       ? `the clone has local commits on ${pending.base}; pull it yourself`
       : treeDivergence
 
+    const recorded = snapshot.results[pending.submission]
+    let needsRestart = false
+    let installFailed: string | undefined
+    let restartsItself = false
+    if (advanced) {
+      const intoHostClone = (await realpath(pending.source)) === (await realpath(host.ultimateRoot))
+      needsRestart = intoHostClone && restartNeeded(recorded.paths ?? [])
+      if (intoHostClone && (await installOwed(host.ultimateRoot)))
+        installFailed = await installOwedPackages(host.ultimateRoot).then(() => undefined, failure)
+      restartsItself = needsRestart && !installFailed && !process.env.ULTIMATE_INSTANCE_OWNER
+    }
+
     const concluded = await host.harness().commit(async (tx) => {
       const draft = await tx.doc(doc, ROOT_CONVERSATION_ID)
       const saved = draft.pendingPrs[String(pending.conversationId)]
@@ -134,33 +144,33 @@ export function createPrWatch(options: {
       result.sha = mergedSha
       result.mergedAt = Date.now()
       if (mergedDivergence) result.divergence = mergedDivergence
-      if (!advanced) return false
-      const needsRestart =
-        (await realpath(pending.source)) === (await realpath(host.ultimateRoot)) &&
-        restartNeeded(result.paths ?? [])
-      const restartsItself =
-        needsRestart &&
-        !process.env.ULTIMATE_INSTANCE_OWNER &&
-        host.extensions().some((extension) => extension.name === 'update' && extension.enabled)
-      if (needsRestart) result.needsRestart = true
-      if (restartsItself) result.restartsItself = true
-      draft.items[String(pending.conversationId)].landed = mergedSha
-      let concludedInThisCommit = false
-      if (await working(tx, pending.conversationId))
-        draft.items[String(pending.conversationId)].landedOpen = { submission: pending.submission }
-      else
-        try {
-          await conclude(tx, pending.conversationId)
-          concludedInThisCommit = true
-        } catch (error) {
-          host.notice(
-            `Not concluding #${pending.conversationId} after its pull request merged: ${String(error)}`,
-          )
-        }
       const commits = (result.commits ?? []).map((commit) => {
         const space = commit.indexOf(' ')
         return { sha: commit.slice(0, space), subject: commit.slice(space + 1) }
       })
+      let concludedInThisCommit = false
+      if (advanced) {
+        if (needsRestart) result.needsRestart = true
+        if (restartsItself) result.restartsItself = true
+        if (installFailed) {
+          result.hint = installHint
+          result.output = installFailed
+        }
+        draft.items[String(pending.conversationId)].landed = mergedSha
+        if (await working(tx, pending.conversationId))
+          draft.items[String(pending.conversationId)].landedOpen = {
+            submission: pending.submission,
+          }
+        else
+          try {
+            await conclude(tx, pending.conversationId)
+            concludedInThisCommit = true
+          } catch (error) {
+            host.notice(
+              `Not concluding #${pending.conversationId} after its pull request merged: ${String(error)}`,
+            )
+          }
+      }
       await host.emit(tx, SubmissionLanded, {
         submission: pending.submission,
         conversationId: pending.conversationId,
@@ -188,10 +198,10 @@ export function createPrWatch(options: {
   }
 
   async function onClosed(pending: PendingPr) {
-    await host.harness().commit(async (tx) => {
+    const closed = await host.harness().commit(async (tx) => {
       const draft = await tx.doc(doc, ROOT_CONVERSATION_ID)
       const saved = draft.pendingPrs[String(pending.conversationId)]
-      if (!saved || saved.submission !== pending.submission) return
+      if (!saved || saved.submission !== pending.submission) return false
       delete draft.pendingPrs[String(pending.conversationId)]
       const result = draft.results[pending.submission]
       if (result !== undefined) {
@@ -204,7 +214,19 @@ export function createPrWatch(options: {
         target: pending.base,
         reason: 'the pull request was closed without merging',
       })
+      return true
     }, context)
+    if (!closed) return
+    const conversation = await host.harness().conversation(pending.conversationId, context)
+    await conversation?.submit(
+      {
+        type: 'input',
+        content: `[lander] Submission ${pending.submission} (#${pending.conversationId}) was not landed: the pull request was closed without merging. Re-open it, or re-submit to open a new one.`,
+        whenBusy: 'followUp',
+        requestId: `pr:${pending.submission}`,
+      },
+      context,
+    )
   }
 
   async function reconcilePr(pending: PendingPr): Promise<void> {
