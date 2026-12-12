@@ -19,5 +19,6 @@
       { "command": "pnpm test:affected", "timeout": 900 }
     ],
     "push": "origin"
-  }
+  },
+  "port": 4747
 }
